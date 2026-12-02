@@ -1,5 +1,6 @@
 import re
 from urllib.parse import quote, unquote, urlparse
+
 import requests
 from flask import Flask, Response, jsonify, request, stream_with_context
 
@@ -28,6 +29,11 @@ def find_audio_url(file_obj):
     return None
 
 
+@app.route("/")
+def home():
+    return jsonify({"ok": True, "service": "kits-dl"})
+
+
 @app.route("/api/kits-dl", methods=["POST"])
 def kits_dl():
     data = request.get_json(silent=True) or {}
@@ -39,14 +45,14 @@ def kits_dl():
     if not project_id or not token:
         return jsonify({"ok": False, "error": "Provide a Kits Studio project URL/ID and Bearer token."}), 400
 
-    params = [
-        ("projectId", project_id),
-        ("perPage", "1"),
-        ("page", "1"),
-        ("statuses[]", "success"),
-        ("orderBy", "createdAt"),
-        ("order", "desc"),
-    ]
+    params = {
+        "orderBy": "createdAt",
+        "order": "desc",
+        "projectId": project_id,
+        "preloadVoiceModel": "true",
+        "perPage": "10",
+        "page": "1",
+    }
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/json",
@@ -60,9 +66,13 @@ def kits_dl():
             return jsonify({"ok": False, "error": "Invalid or expired Kits.ai Bearer token."}), 401
         r.raise_for_status()
 
-        jobs = r.json().get("data") or []
+        raw_jobs = r.json().get("data") or []
+        jobs = [j for j in raw_jobs if str(j.get("jobStatus") or "").lower() == "success"]
         if not jobs:
-            return jsonify({"ok": False, "error": "No completed conversion found in this project."}), 404
+            return jsonify({
+                "ok": False,
+                "error": f"No completed conversion found in project {project_id} (total jobs returned: {len(raw_jobs)}).",
+            }), 404
 
         job = jobs[0]
         # Prefer full outputFile if paid, fall back to free-tier lossyOutputFile
@@ -96,7 +106,8 @@ def kits_proxy():
     filename = re.sub(r"[^a-zA-Z0-9._-]", "_", request.args.get("name") or "kits_voice.mp3")
 
     parsed = urlparse(target)
-    if parsed.scheme != "https" or not parsed.netloc.endswith(".r2.cloudflarestorage.com"):
+    allowed_hosts = (".r2.cloudflarestorage.com", ".amazonaws.com")
+    if parsed.scheme != "https" or not parsed.netloc.endswith(allowed_hosts):
         return jsonify({"ok": False, "error": "Invalid audio host."}), 400
 
     upstream = requests.get(target, stream=True, timeout=(5, 30))
@@ -123,3 +134,7 @@ def kits_proxy():
         mimetype=upstream.headers.get("Content-Type", "audio/mpeg"),
         headers=resp_headers,
     )
+
+
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=5000, debug=False)
