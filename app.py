@@ -7,6 +7,10 @@ from flask import Flask, Response, jsonify, request, stream_with_context
 app = Flask(__name__)
 
 KITS_JOBS_URL = "https://arpeggi.io/api/v2/ml-inference-jobs"
+BROWSER_UA = (
+    "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+)
 
 
 def extract_project_id(raw):
@@ -55,33 +59,53 @@ def kits_dl():
     }
     headers = {
         "Authorization": f"Bearer {token}",
-        "Accept": "application/json",
+        "Accept": "application/json, text/plain, */*",
         "Origin": "https://app.kits.ai",
         "Referer": "https://app.kits.ai/",
+        "User-Agent": BROWSER_UA,
     }
 
     try:
         r = requests.get(KITS_JOBS_URL, params=params, headers=headers, timeout=(4, 12))
         if r.status_code == 401:
-            return jsonify({"ok": False, "error": "Invalid or expired Kits.ai Bearer token."}), 401
+            return jsonify({"ok": False, "error": "Invalid or expired Kits.ai Bearer token (401)."}), 401
         r.raise_for_status()
 
-        raw_jobs = r.json().get("data") or []
+        payload = r.json()
+        raw_jobs = payload.get("data") or []
+
+        # Fallback: check if any jobs exist on the account without projectId filter
+        if not raw_jobs:
+            r2 = requests.get(
+                KITS_JOBS_URL,
+                params={"orderBy": "createdAt", "order": "desc", "perPage": "5", "page": "1"},
+                headers=headers,
+                timeout=(4, 12),
+            )
+            p2 = r2.json() if r2.ok else {}
+            acct_jobs = p2.get("data") or []
+            return jsonify({
+                "ok": False,
+                "error": (
+                    f"0 jobs in project {project_id}. "
+                    f"Account total without filter: {len(acct_jobs)} (HTTP {r2.status_code}). "
+                    f"Raw meta: {payload.get('meta')}"
+                ),
+            }), 404
+
         jobs = [j for j in raw_jobs if str(j.get("jobStatus") or "").lower() == "success"]
         if not jobs:
             return jsonify({
                 "ok": False,
-                "error": f"No completed conversion found in project {project_id} (total jobs returned: {len(raw_jobs)}).",
+                "error": f"Found {len(raw_jobs)} jobs in project {project_id}, none with jobStatus=success.",
             }), 404
 
         job = jobs[0]
-        # Prefer full outputFile if paid, fall back to free-tier lossyOutputFile
         audio_url = find_audio_url(job.get("outputFile")) or find_audio_url(job.get("lossyOutputFile"))
         if not audio_url:
             return jsonify({
                 "ok": False,
-                "error": "Job found, but output URL field name differed.",
-                "debug_keys": list((job.get("lossyOutputFile") or {}).keys()),
+                "error": f"Job {job.get('id')} found, but output URL key differed: {list((job.get('lossyOutputFile') or {}).keys())}",
             }), 502
 
         orig_name = (job.get("metadata") or {}).get("originalInputFileName") or f"kits_{job.get('id')}"
