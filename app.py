@@ -13,6 +13,7 @@ UA = (
     "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 )
+DELTA_TYPES = {"delta", "token", "chunk", "text_delta", "content_block_delta"}
 
 
 def parse_body():
@@ -29,9 +30,20 @@ def parse_body():
     return {"message": raw.strip()} if raw.strip() else {}
 
 
-def clean_reply(text):
+def clean_reply(text, prompt=""):
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.S | re.I)
     text = re.sub(r"<think>.*$", "", text, flags=re.S | re.I)
+    text = re.sub(
+        r"High demand right now[^\n.]*\.?\s*With Plus or Pro there'?s no waiting\.?",
+        "",
+        text,
+        flags=re.I,
+    )
+    text = text.lstrip()
+    if prompt and text.lower().startswith(prompt.lower()) and len(text) > len(prompt):
+        after = text[len(prompt):]
+        if after and not after[0].isspace():
+            text = after.lstrip()
     return text.strip()
 
 
@@ -61,24 +73,27 @@ def split_pages(text, limit=1800, max_pages=5):
 
 def extract_piece(ev):
     etype = str(ev.get("type") or "").lower()
-    if etype == "delta" and isinstance(ev.get("chunk"), str):
-        return ev["chunk"]
-    if isinstance(ev.get("chunk"), str):
-        return ev["chunk"]
-    delta = ev.get("delta")
-    if isinstance(delta, dict):
-        val = delta.get("content") or delta.get("text")
-        if isinstance(val, str):
-            return val
+    if etype:
+        if etype not in DELTA_TYPES:
+            return ""
+        if isinstance(ev.get("chunk"), str):
+            return ev["chunk"]
+        delta = ev.get("delta")
+        if isinstance(delta, dict):
+            val = delta.get("content") or delta.get("text")
+            if isinstance(val, str):
+                return val
+        for k in ("content", "text", "token"):
+            if isinstance(ev.get(k), str):
+                return ev[k]
+        return ""
+
     choices = ev.get("choices")
     if isinstance(choices, list) and choices:
         c0 = choices[0] if isinstance(choices[0], dict) else {}
         val = (c0.get("delta") or {}).get("content") or (c0.get("message") or {}).get("content")
         if isinstance(val, str):
             return val
-    for k in ("content", "text", "token", "reply", "response"):
-        if isinstance(ev.get(k), str):
-            return ev[k]
     return ""
 
 
@@ -120,7 +135,7 @@ def notrack():
     total_chars = 0
     try:
         with requests.post(
-            NOTRACK_URL, headers=headers, json=payload, stream=True, timeout=(6, 15)
+            NOTRACK_URL, headers=headers, json=payload, stream=True, timeout=(6, 25)
         ) as r:
             if not r.ok:
                 return (
@@ -129,7 +144,7 @@ def notrack():
                 )
             try:
                 for raw in r.iter_lines(chunk_size=1, decode_unicode=True):
-                    if time.time() - t0 >= 15.5:
+                    if time.time() - t0 >= 30.0:
                         break
                     if not raw:
                         continue
@@ -168,7 +183,7 @@ def notrack():
     except Exception as exc:
         return jsonify({"ok": False, "error": str(exc)}), 502
 
-    full_text = clean_reply("".join(chunks))
+    full_text = clean_reply("".join(chunks), prompt=msg)
     if not full_text:
         return jsonify({"ok": False, "error": "Empty reply from NoTrack."}), 502
 
